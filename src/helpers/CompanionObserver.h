@@ -18,6 +18,9 @@ class CompanionObserverHost : public MQTTBridgeHost {
 public:
   virtual void saveObserverNodePrefs() = 0;                  // persists ota_channel ("ota_ch")
   virtual void drainObserverOutbound(uint32_t timeout_ms) = 0;  // flush queued TX before an OTA
+  // Other TLS clients let go of the network before the flash. False: one did not, do not flash.
+  virtual bool pauseForObserverOta() { return true; }
+  virtual void resumeAfterObserverOta() { }   // only reached when the flash did not happen
 };
 
 class CompanionObserver : public ObserverCallbacks {
@@ -45,6 +48,10 @@ public:
   bool handleCommand(uint32_t sender_timestamp, const char* command, char* reply);
 
   const MQTTPrefs* prefs() const { return _config.prefs(); }
+  // Saves other settings in place of these and starts the changed slots again (one bit each).
+  // False: they could not be saved, and nothing changed.
+  bool replacePrefs(const MQTTPrefs& next, uint8_t slots);
+  static int maxBrokers();   // MQTT connections this board holds at once
   bool configHeld() const { return _config.isHeld(); }
   bool isBridgeRunning() const;
   int queueSize() const;

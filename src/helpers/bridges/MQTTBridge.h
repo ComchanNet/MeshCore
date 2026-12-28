@@ -307,6 +307,8 @@ private:
   // _slot_reconfigure_pending; a single-byte volatile store/load is atomic.
   volatile bool _status_publish_pending[RUNTIME_MQTT_SLOTS];
 
+  volatile uint32_t _slot_packets[RUNTIME_MQTT_SLOTS];   // packets published since the slot connected
+
   // Set by the bridge task before connect()/reconnect(), so a failure the event task
   // delivers before that call returns is still seen; cleared by the attempt's outcome
   // (including an ignored late CONNECTED) or a deliberate stop.
@@ -940,6 +942,14 @@ public:
     uint16_t filter_mask;
   };
   static bool getSlotStatusSnapshot(int slot_index, SlotStatusSnapshot* out);
+  /** How one slot's connection is doing. From flags only, like getSlotCounts(). */
+  struct SlotLink {
+    bool connected;
+    bool failed;         // `error` says why the last attempt did not work
+    char error[96];
+    uint32_t packets;    // published since it connected
+  };
+  static bool getSlotLink(int slot_index, SlotLink* out);
   /** Enabled and connected slot counts from flags only (never touches a slot's
    *  client, which the MQTT task may delete), so safe to poll from a UI loop.
    *  Returns false when the bridge is not running. */

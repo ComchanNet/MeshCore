@@ -3,6 +3,7 @@
 #ifdef WITH_MQTT_BRIDGE
 
 #include <Arduino.h>
+#include <new>
 #include "bridges/MQTTBridge.h"
 #include "MQTTPrefsAtomicStore.h"
 #include "NetworkHostname.h"
@@ -85,8 +86,13 @@ void CompanionObserver::loop() {
 #ifdef OTA_MANIFEST_BASE
   if (_ota_update_at && (long)(millis() - _ota_update_at) >= 0) {   // deferred `ota update`
     _ota_update_at = 0;
-    // Strict: a stopped bridge whose last stop timed out also blocks the flash.
-    _bridge_ctl.runOta(*this, _bridge, true);
+    if (_host.pauseForObserverOta()) {
+      // Strict: a stopped bridge whose last stop timed out also blocks the flash.
+      _bridge_ctl.runOta(*this, _bridge, true);
+    } else {
+      Serial.println("OTA: aborted, the Atalaya connection did not close in time");
+    }
+    _host.resumeAfterObserverOta();
   }
 #endif
 }
@@ -156,6 +162,23 @@ int CompanionObserver::connectedSlots() const {
 int CompanionObserver::configuredSlots() const {
   int enabled = 0;
   return MQTTBridge::getSlotCounts(nullptr, &enabled) ? enabled : -1;
+}
+
+bool CompanionObserver::replacePrefs(const MQTTPrefs& next, uint8_t slots) {
+  if (_config.isHeld()) return false;
+  MQTTPrefs* before = new (std::nothrow) MQTTPrefs(*_config.prefs());   // too large for the stack
+  if (!before) return false;
+  char reply[161];
+  *_config.prefs() = next;
+  const bool saved = _config.persistWithRollback(before, reply);
+  delete before;
+  for (int i = 0; saved && i < MAX_MQTT_SLOTS; i++) if (slots & (1u << i)) restartBridgeSlot(i);
+  return saved;
+}
+
+int CompanionObserver::maxBrokers() {
+  const int active = MQTTBridge::getMaxActiveSlots();
+  return active < RUNTIME_MQTT_SLOTS ? active : RUNTIME_MQTT_SLOTS;
 }
 
 bool CompanionObserver::saveObserverPrefs() {

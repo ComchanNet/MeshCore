@@ -73,6 +73,9 @@
 #ifdef WITH_MQTT_BRIDGE
 #include <helpers/CompanionObserver.h>
 #endif
+#ifdef WITH_ATALAYA_EDGE
+#include <helpers/atalaya/AtalayaClient.h>
+#endif
 
 /* -------------------------------------------------------------------------------------- */
 
@@ -91,6 +94,9 @@ struct AdvertPath {
 class MyMesh : public BaseChatMesh, public DataStoreHost, public NodeDiagHost
 #ifdef WITH_MQTT_BRIDGE
   , public CompanionObserverHost
+#endif
+#ifdef WITH_ATALAYA_EDGE
+  , public AtalayaClient::RadioSource
 #endif
 {
 public:
@@ -144,6 +150,23 @@ public:
       delay(1);
     }
   }
+#endif
+#ifdef WITH_ATALAYA_EDGE
+  bool pauseForObserverOta() override { return _atalaya.pause(); }
+  void resumeAfterObserverOta() override { _atalaya.resume(); }
+  void describeRadio(atalaya::RadioFacts& facts) override;
+  void keepRepeaters() override;
+  void readStats(atalaya::DeviceStats& stats) override;
+  bool runLine(const char* line, char* reply) override;
+  void restartDevice() override;
+  bool airLogin(const uint8_t* key, const char* password, uint32_t& estimate) override;
+  bool airLine(const uint8_t* key, const char* line, uint8_t attempt, uint32_t& estimate) override;
+  bool airRequest(const uint8_t* key, const uint8_t* data, uint8_t size, uint32_t& tag, uint32_t& estimate) override;
+  bool airContact(const uint8_t* key, bool add, const atalaya::NodeRoute* set, atalaya::NodeRoute& route) override;
+  void airNodes(uint16_t from, atalaya::NodePage& page) override;
+  bool appLoginOpen(const uint8_t* key) override;
+  bool appRequestOpen(uint32_t tag) override;
+  CompanionObserver& observer() override { return _observer; }
 #endif
 
 protected:
@@ -215,6 +238,9 @@ protected:
 
   void clearPendingReqs() {
     pending_login = pending_status = pending_telemetry = pending_discovery = pending_req = 0;
+#ifdef WITH_ATALAYA_EDGE
+    memset(&_held_login, 0, sizeof(_held_login));
+#endif
   }
 
 public:
@@ -294,6 +320,13 @@ private:
   TransportKey send_scope;
 #ifdef WITH_MQTT_BRIDGE
   CompanionObserver _observer;
+#endif
+#ifdef WITH_ATALAYA_EDGE
+  AtalayaClient _atalaya;
+  uint32_t _login_sent_at = 0;   // the app's
+  // The app's login to a node that Atalaya is logging in to: sent once that is over.
+  struct { bool waiting; uint8_t key[PUB_KEY_SIZE]; char password[16]; } _held_login;
+  void sendHeldLogin();
 #endif
 
   uint8_t cmd_frame[MAX_FRAME_SIZE + 1];

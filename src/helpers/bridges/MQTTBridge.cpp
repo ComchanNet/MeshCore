@@ -38,7 +38,7 @@
 #include <freertos/task.h>
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
-#include <mbedtls/platform.h>
+#include "../esp32/TlsTrust.h"
 #endif
 
 // Effective MQTT origin: empty mqtt_origin follows node_name; otherwise mqtt_origin override (quotes stripped).
@@ -139,16 +139,6 @@ bool MQTTBridge::isConfigValid(const MQTTPrefs* obs) {
   return false;
 }
 
-// Optional embedded CA bundle symbols produced by board_build.embed_files.
-// Weak linkage keeps non-bundle builds linkable and allows runtime fallback.
-extern const uint8_t rootca_crt_bundle_start[] asm("_binary_src_certs_x509_crt_bundle_bin_start") __attribute__((weak));
-extern const uint8_t rootca_crt_bundle_end[] asm("_binary_src_certs_x509_crt_bundle_bin_end") __attribute__((weak));
-
-// Track whether the global cert bundle has been loaded into s_crt_bundle.
-// Loading must happen exactly once to avoid a use-after-free race when multiple
-// TLS slots are set up in sequence (each connect() launches an async task).
-static bool s_ca_bundle_loaded = false;
-
 // PSRAM-aware allocation: prefer PSRAM on ESP32 when BOARD_HAS_PSRAM, fallback to internal heap or malloc.
 // Use psram_free() for any pointer returned by psram_malloc().
 static void* psram_malloc(size_t size) {
@@ -160,17 +150,6 @@ static void* psram_malloc(size_t size) {
   return p;
 #else
   return malloc(size);
-#endif
-}
-
-static void* psram_calloc(size_t n, size_t size) {
-  if (n == 0 || size == 0) return nullptr;
-#if defined(ESP_PLATFORM) && defined(BOARD_HAS_PSRAM)
-  void* p = heap_caps_calloc(n, size, MALLOC_CAP_SPIRAM);
-  if (p != nullptr) return p;
-  return heap_caps_calloc(n, size, MALLOC_CAP_INTERNAL);
-#else
-  return calloc(n, size);
 #endif
 }
 
@@ -196,17 +175,6 @@ static void* psram_realloc(void* ptr, size_t new_size) {
   return heap_caps_realloc(ptr, new_size, MALLOC_CAP_INTERNAL);
 #else
   return realloc(ptr, new_size);
-#endif
-}
-
-// Install the PSRAM-backed mbedTLS allocator once per boot; the setting lasts for the process.
-static void installTlsAllocatorOnce() {
-  static bool installed = false;
-  if (installed) return;
-  installed = true;
-#if defined(BOARD_HAS_PSRAM)
-  mbedtls_platform_set_calloc_free(psram_calloc, psram_free);
-  MQTT_DEBUG_PRINTLN("mbedTLS allocator redirected to PSRAM");
 #endif
 }
 
@@ -501,6 +469,33 @@ bool MQTTBridge::getSlotStatusSnapshot(int slot_index, SlotStatusSnapshot* out) 
   // Lets the portal show why a healthy slot is quiet.
   out->filter_mask = b->_obs ? b->_obs->mqtt_slot_packet_filter[slot_index]
                              : MQTTPacketFilter::kAllPacketTypes;
+  return true;
+}
+
+bool MQTTBridge::getSlotLink(int slot_index, SlotLink* out) {
+  if (out == nullptr || slot_index < 0 || slot_index >= RUNTIME_MQTT_SLOTS) return false;
+  if (s_mqtt_bridge_instance == nullptr || !s_mqtt_bridge_instance->_initialized) return false;
+  const MQTTBridge* b = s_mqtt_bridge_instance;
+  const MQTTSlot& slot = b->_slots[slot_index];
+  out->connected = slot.enabled && slot.connected;
+  out->packets = b->_slot_packets[slot_index];
+  out->failed = false;
+  out->error[0] = '\0';
+  if (out->connected || slot.last_error_time == 0) return true;
+  out->failed = true;
+  if (slot.last_connack_code != 0) {
+    const char* why = MQTTErrorLabels::connackReason(slot.last_connack_code);
+    snprintf(out->error, sizeof(out->error), "The broker refused the connection: %s (%u).",
+             why ? why : "no known reason", (unsigned)slot.last_connack_code);
+  } else if (slot.last_tls_err != 0) {
+    const char* why = tlsErrorStr(slot.last_tls_err);
+    snprintf(out->error, sizeof(out->error), "Could not connect: %s (0x%04X).",
+             why ? why : "TLS error", (unsigned)slot.last_tls_err);
+  } else if (slot.last_sock_errno != 0) {
+    snprintf(out->error, sizeof(out->error), "Could not connect: socket error %d.", slot.last_sock_errno);
+  } else {
+    snprintf(out->error, sizeof(out->error), "Could not connect.");
+  }
   return true;
 }
 
@@ -902,6 +897,7 @@ MQTTBridge::MQTTBridge(MQTTBridgeHost *host, MQTTPrefs *obs, mesh::PacketManager
     _slot_force_jwt_mint[i] = false;
     _status_publish_pending[i] = false;
     _slot_attempt_pending[i] = false;
+    _slot_packets[i] = 0;
     _slot_disconnect_owed[i] = false;
   }
 
@@ -1084,7 +1080,7 @@ void MQTTBridge::begin() {
   #endif
 
   // Install the TLS allocator before the bridge task exists, so no TLS session depends on NTP ordering.
-  installTlsAllocatorOnce();
+  TlsTrust::installAllocatorOnce();
 
   // Limit active slots based on available memory (see getMaxActiveSlots()).
   _max_active_slots = getMaxActiveSlots();
@@ -1915,6 +1911,7 @@ bool MQTTBridge::ensureSlotClient(int index) {
     }
     MQTT_DEBUG_PRINTLN("MQTT%d connected", index + 1);
     _slot_attempt_pending[index] = false;
+    _slot_packets[index] = 0;
     _slots[index].client_state = ClientState::Connected;
     _slots[index].connected = true;
 #ifdef ESP_PLATFORM
@@ -2324,39 +2321,18 @@ bool MQTTBridge::setupSlot(int index) {
       index + 1, slot.broker_uri, slot.host, (unsigned)slot.port);
 
     // Custom TLS/WSS slots need a CA bundle for server verification.
-    // The bundle is loaded into the global s_crt_bundle exactly once to avoid
-    // a use-after-free race: connect() launches an async FreeRTOS task, and
-    // calling setCACertBundle() again from a later slot would free the global
-    // crts array while a prior slot's TLS handshake may still be reading it.
+    // TlsTrust loads it exactly once: connect() launches an async FreeRTOS task,
+    // and loading it again would free the crts array while another client's
+    // handshake may still be reading it.
     const bool needs_tls = mqttTransportIsEncrypted(mqttTransportFromUri(slot.broker_uri));
     if (needs_tls) {
-      if (!s_ca_bundle_loaded) {
-        size_t bundle_len = 0;
-        if (rootca_crt_bundle_start != nullptr &&
-            rootca_crt_bundle_end != nullptr &&
-            rootca_crt_bundle_end > rootca_crt_bundle_start) {
-          bundle_len = static_cast<size_t>(rootca_crt_bundle_end - rootca_crt_bundle_start);
-        }
-
-        if (bundle_len > 0) {
-          MQTT_DEBUG_PRINTLN("MQTT global CA bundle init: embedded bundle (%u bytes)",
-            (unsigned)bundle_len);
-          // Load the bundle into the global s_crt_bundle via this client. The
-          // load is global and one-shot (calling it again would free the crts
-          // array while another slot's handshake may still be reading it); the
-          // per-client attach pointer is set uniformly in the apply step below.
-          slot.client->setCACertBundle(rootca_crt_bundle_start, bundle_len);
-          s_ca_bundle_loaded = true;
-        } else {
-          MQTT_DEBUG_PRINTLN("MQTT%d TLS: no embedded cert bundle available", index + 1);
-        }
-      } else {
-        // Global bundle already loaded — just attach the callback for this client.
+      const bool bundle_loaded = TlsTrust::ensureBundle();
+      if (bundle_loaded) {
         slot.client->attachArduinoCACertBundle(true);
+        cfg_trust = MqttTrust::Bundle;
       }
       MQTT_DEBUG_PRINTLN("MQTT%d TLS verify: CA bundle %s", index + 1,
-        s_ca_bundle_loaded ? "active" : "unavailable");
-      if (s_ca_bundle_loaded) cfg_trust = MqttTrust::Bundle;
+        bundle_loaded ? "active" : "unavailable");
     } else {
       MQTT_DEBUG_PRINTLN("MQTT%d custom broker uses non-TLS transport", index + 1);
     }
@@ -4904,6 +4880,7 @@ bool MQTTBridge::publishPacket(mesh::Packet* packet, bool is_tx,
           _slots[i].enabled && _slots[i].client && _slots[i].connected) {
         if (buildTopicForSlot(i, MSG_PACKETS, topic, sizeof(topic))) {
           if (publishToSlot(i, topic, active_buffer, (size_t)len, false)) {
+            _slot_packets[i] = _slot_packets[i] + 1;
             published = true;
           }
         }

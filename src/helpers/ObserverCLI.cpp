@@ -24,7 +24,7 @@
 #ifdef ESP_PLATFORM
 #include "LinkPing.h"
 #include <WiFi.h>
-#include <WiFiClientSecure.h>
+#include "esp32/TlsTrust.h"
 #ifndef NETWORK_ETHERNET_ONLY
 #include <esp_wifi.h>
 #endif
@@ -51,11 +51,6 @@ static uint32_t _atoi(const char* sp) {
 }
 
 #ifdef ESP_PLATFORM
-// Optional embedded CA bundle symbols produced by board_build.embed_files.
-// Weak linkage keeps non-bundle builds linkable.
-extern const uint8_t rootca_crt_bundle_start[] asm("_binary_src_certs_x509_crt_bundle_bin_start") __attribute__((weak));
-extern const uint8_t rootca_crt_bundle_end[] asm("_binary_src_certs_x509_crt_bundle_bin_end") __attribute__((weak));
-
 static bool parseTlsBundleTarget(const char* input, char* host_out, size_t host_out_size, uint16_t* port_out) {
   if (!input || !host_out || host_out_size == 0 || !port_out) return false;
 
@@ -1401,13 +1396,7 @@ bool ObserverConfig::handleCommand(uint32_t sender_timestamp, char* command, cha
       snprintf(reply, 160, "ERR: %s not connected",
                activeNetworkLink().mediumName());
     } else {
-      size_t bundle_len = 0;
-      if (rootca_crt_bundle_start != nullptr &&
-          rootca_crt_bundle_end != nullptr &&
-          rootca_crt_bundle_end > rootca_crt_bundle_start) {
-        bundle_len = static_cast<size_t>(rootca_crt_bundle_end - rootca_crt_bundle_start);
-      }
-      if (bundle_len == 0) {
+      if (!TlsTrust::ensureBundle()) {
         strcpy(reply, "ERR: no embedded cert bundle");
       } else {
         char host[96];
@@ -1415,12 +1404,8 @@ bool ObserverConfig::handleCommand(uint32_t sender_timestamp, char* command, cha
         if (!parseTlsBundleTarget(command + 15, host, sizeof(host), &port)) {
           strcpy(reply, "ERR: usage tls.bundletest <host[:port]|url>");
         } else {
-          WiFiClientSecure client;
-#if ESP_ARDUINO_VERSION_MAJOR >= 3
-          client.setCACertBundle(rootca_crt_bundle_start, bundle_len);
-#else
-          client.setCACertBundle(rootca_crt_bundle_start);
-#endif
+          TlsTrust::Client client;
+          client.useBundle();
           client.setTimeout(8000);
           bool ok = client.connect(host, port);
           if (ok) {

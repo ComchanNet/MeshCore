@@ -374,6 +374,18 @@ void MyMesh::onContactsFull() {
   }
 }
 
+#ifdef WITH_ATALAYA_EDGE
+static void describeNode(const ContactInfo& contact, atalaya::NodeFacts& node) {
+  static_assert(ADV_TYPE_CHAT == 1 && ADV_TYPE_REPEATER == 2 && ADV_TYPE_ROOM == 3 && ADV_TYPE_SENSOR == 4, "see writeNode()");
+  memcpy(node.key, contact.id.pub_key, sizeof(node.key));
+  StrHelper::strncpy(node.name, contact.name, sizeof(node.name));
+  node.type = contact.type;
+  node.last_advert = contact.last_advert_timestamp;
+  node.lat = contact.gps_lat;
+  node.lon = contact.gps_lon;
+}
+#endif
+
 void MyMesh::onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path_len, const uint8_t* path) {
   if (_serial->isConnected()) {
     if (is_new) {
@@ -407,6 +419,14 @@ void MyMesh::onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path
   }
 
   if (_listener) _listener->onDiscoveredContact(contact, is_new, path_len, path);
+#ifdef WITH_ATALAYA_EDGE
+  if (_atalaya.wantsNodes()) {
+    atalaya::NodeFacts node;
+    describeNode(contact, node);
+    node.last_advert = getRTCClock()->getCurrentTime();   // just now, whatever its own clock says
+    _atalaya.onHeard(node);
+  }
+#endif
 
   if (!is_new) dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY); // only schedule lazy write for contacts that are in contacts[]
 }
@@ -542,6 +562,9 @@ void MyMesh::onMessageRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_t 
 
 void MyMesh::onCommandDataRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_t sender_timestamp, const char *text) {
   markConnectionActive(from); // in case this is from a server, and we have a connection
+#ifdef WITH_ATALAYA_EDGE
+  if (_atalaya.onText(from.id.pub_key, text)) return;   // the reply to Atalaya, not to the app
+#endif
   queueMessage(from, TXT_TYPE_CLI_DATA, pkt, sender_timestamp, NULL, 0, text);
 }
 
@@ -698,6 +721,9 @@ uint8_t MyMesh::onContactRequest(const ContactInfo &contact, uint32_t sender_tim
 }
 
 void MyMesh::onContactResponse(const ContactInfo &contact, const uint8_t *data, uint8_t len) {
+#ifdef WITH_ATALAYA_EDGE
+  if (_atalaya.onResponse(contact.id.pub_key, data, len)) return;   // the reply to Atalaya, not to the app
+#endif
   uint32_t tag;
   memcpy(&tag, data, 4);
 
@@ -1043,7 +1069,169 @@ void MyMesh::begin() {
 #ifdef WITH_MQTT_BRIDGE
   _observer.begin(this, _radio, _ms, _mgr, getRTCClock(), &self_id);
 #endif
+#ifdef WITH_ATALAYA_EDGE
+  _atalaya.begin(*this);   // the observer above brings up the network and the clock
+#endif
 }
+
+#ifdef WITH_ATALAYA_EDGE
+void MyMesh::describeRadio(atalaya::RadioFacts& facts) {
+  mesh::Utils::toHex(facts.public_key, self_id.pub_key, PUB_KEY_SIZE);
+  for (char* p = facts.public_key; *p; p++) *p = tolower(*p);
+  atalaya::copyText(facts.name, sizeof(facts.name), _prefs.node_name);
+  atalaya::copyText(facts.firmware, sizeof(facts.firmware), FIRMWARE_VERSION);
+  atalaya::copyText(facts.board, sizeof(facts.board), board.getManufacturerName());
+  facts.freq_mhz = _prefs.freq;
+  facts.bw_khz = _prefs.bw;
+  facts.sf = _prefs.sf;
+  facts.cr = _prefs.cr;
+  facts.tx_power_dbm = _prefs.tx_power_dbm;
+  facts.max_contacts = MAX_CONTACTS;
+  facts.add_chat = shouldAutoAddContactType(ADV_TYPE_CHAT);
+  facts.add_repeater = shouldAutoAddContactType(ADV_TYPE_REPEATER);
+  facts.add_room = shouldAutoAddContactType(ADV_TYPE_ROOM);
+  facts.add_sensor = shouldAutoAddContactType(ADV_TYPE_SENSOR);
+  facts.overwrite_oldest = shouldOverwriteWhenFull();
+  facts.path_hash_size = _prefs.path_hash_mode > 2 ? 3 : _prefs.path_hash_mode + 1;
+}
+
+// What the app sets with CMD_SET_AUTOADD_CONFIG and CMD_SET_OTHER_PARAMS.
+void MyMesh::keepRepeaters() {
+  const uint8_t types = AUTO_ADD_CHAT | AUTO_ADD_REPEATER | AUTO_ADD_ROOM_SERVER | AUTO_ADD_SENSOR;
+  const uint8_t config = (_prefs.autoadd_config & ~types) | AUTO_ADD_REPEATER | AUTO_ADD_OVERWRITE_OLDEST;
+  const uint8_t manual = _prefs.manual_add_contacts | 1;   // 0 adds every type
+  if (config == _prefs.autoadd_config && manual == _prefs.manual_add_contacts) return;
+  _prefs.autoadd_config = config;
+  _prefs.manual_add_contacts = manual;
+  savePrefs();
+}
+
+// The same numbers as CMD_GET_STATS.
+void MyMesh::readStats(atalaya::DeviceStats& stats) {
+  stats.battery_mv = board.getBattMilliVolts();
+  stats.tx_queue = _mgr->getOutboundCount(0xFFFFFFFF);
+  stats.err_events = _err_flags;
+  stats.noise_floor = _radio->getNoiseFloor();
+  stats.last_rssi = radio_driver.getLastRSSI();
+  stats.last_snr = radio_driver.getLastSNR();
+  stats.packets_recv = radio_driver.getPacketsRecv();
+  stats.packets_sent = radio_driver.getPacketsSent();
+  stats.recv_errors = radio_driver.getPacketsRecvErrors();
+  stats.tx_airtime_s = getTotalAirTime() / 1000;
+  stats.rx_airtime_s = getReceiveAirTime() / 1000;
+  stats.uptime_s = _ms->getMillis() / 1000;
+  stats.sent_flood = getNumSentFlood();
+  stats.sent_direct = getNumSentDirect();
+  stats.recv_flood = getNumRecvFlood();
+  stats.recv_direct = getNumRecvDirect();
+}
+
+// As a remote admin: secrets stay masked, and the edge's own settings cannot be changed.
+bool MyMesh::runLine(const char* line, char* reply) {
+  const uint32_t now = getRTCClock()->getCurrentTime();
+  return handleCommand(line, now ? now : 1, reply, false);
+}
+
+void MyMesh::restartDevice() {
+  if (dirty_contacts_expiry) saveContacts();   // as for the app's restart
+  board.reboot();
+}
+
+namespace {
+// Atalaya's messages use the device's own scope: the app's choice is for what the app sends.
+struct OwnScope {
+  TransportKey& scope;
+  bool& unscoped;
+  const TransportKey scope_before;
+  const bool unscoped_before;
+  OwnScope(TransportKey& s, bool& u) : scope(s), unscoped(u), scope_before(s), unscoped_before(u) {
+    memset(scope.key, 0, sizeof(scope.key));
+    unscoped = false;
+  }
+  ~OwnScope() { scope = scope_before; unscoped = unscoped_before; }
+};
+}  // namespace
+
+bool MyMesh::airLogin(const uint8_t* key, const char* password, uint32_t& estimate) {
+  ContactInfo* node = lookupContactByPubKey(key, PUB_KEY_SIZE);
+  OwnScope own(send_scope, send_unscoped);
+  return node && sendLogin(*node, password, estimate) != MSG_SEND_FAILED;
+}
+
+bool MyMesh::airLine(const uint8_t* key, const char* line, uint8_t attempt, uint32_t& estimate) {
+  ContactInfo* node = lookupContactByPubKey(key, PUB_KEY_SIZE);
+  OwnScope own(send_scope, send_unscoped);
+  return node && sendCommandData(*node, getRTCClock()->getCurrentTimeUnique(), attempt, TXT_TYPE_CLI_DATA, line, estimate) != MSG_SEND_FAILED;
+}
+
+bool MyMesh::airRequest(const uint8_t* key, const uint8_t* data, uint8_t size, uint32_t& tag, uint32_t& estimate) {
+  ContactInfo* node = lookupContactByPubKey(key, PUB_KEY_SIZE);
+  OwnScope own(send_scope, send_unscoped);
+  return node && sendRequest(*node, data, size, tag, estimate) != MSG_SEND_FAILED;
+}
+
+bool MyMesh::airContact(const uint8_t* key, bool add, const atalaya::NodeRoute* set, atalaya::NodeRoute& route) {
+  static_assert(atalaya::NodeRoute::kFlood == OUT_PATH_UNKNOWN && sizeof(route.path) == MAX_PATH_SIZE, "see NodeRoute");
+  ContactInfo* node = lookupContactByPubKey(key, PUB_KEY_SIZE);
+  if (node && node->type == ADV_TYPE_NONE) {   // one of the app's anonymous requests, not a contact
+    if (!add) return false;
+    memset(node, 0, sizeof(*node));
+    node = nullptr;
+  }
+  if (!node) {
+    if (!add) return false;
+    ContactInfo contact;
+    memset(&contact, 0, sizeof(contact));
+    memcpy(contact.id.pub_key, key, PUB_KEY_SIZE);
+    atalaya::toHex(key, 4, contact.name);      // until its advert says more
+    contact.type = ADV_TYPE_REPEATER;
+    contact.out_path_len = OUT_PATH_UNKNOWN;
+    contact.lastmod = getRTCClock()->getCurrentTime();
+    if (!addContact(contact) || !(node = lookupContactByPubKey(key, PUB_KEY_SIZE))) return false;
+    dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
+  }
+  if (set && (set->length != node->out_path_len || memcmp(set->path, node->out_path, sizeof(set->path)) != 0)) {
+    node->out_path_len = set->length;
+    memcpy(node->out_path, set->path, sizeof(node->out_path));
+    dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
+  }
+  route.length = node->out_path_len;
+  memcpy(route.path, node->out_path, sizeof(route.path));
+  return true;
+}
+
+void MyMesh::airNodes(uint16_t from, atalaya::NodePage& page) {
+  page.count = 0;
+  page.next = 0;
+  ContactInfo contact;
+  for (uint32_t i = from; getContactByIdx(i, contact); i++) {
+    if (contact.type == ADV_TYPE_NONE || contact.isEmptySlot()) continue;
+    if (page.count == atalaya::NodePage::kSize) { page.next = i; return; }
+    describeNode(contact, page.node[page.count++]);
+  }
+}
+
+bool MyMesh::appLoginOpen(const uint8_t* key) {
+  return pending_login && memcmp(&pending_login, key, 4) == 0 && millis() - _login_sent_at < atalaya::Air::kMaxReplyMs;
+}
+
+bool MyMesh::appRequestOpen(uint32_t tag) {
+  return tag && (tag == pending_telemetry || tag == pending_req || tag == pending_discovery);
+}
+
+void MyMesh::sendHeldLogin() {
+  if (!_held_login.waiting || _atalaya.loginOpen(_held_login.key)) return;
+  auto held = _held_login;
+  clearPendingReqs();
+  uint32_t est_timeout;
+  ContactInfo* recipient = lookupContactByPubKey(held.key, PUB_KEY_SIZE);
+  if (recipient && sendLogin(*recipient, held.password, est_timeout) != MSG_SEND_FAILED) {
+    memcpy(&pending_login, held.key, 4);
+    _login_sent_at = millis();
+  }
+  atalaya::wipeMemory(&held, sizeof(held));
+}
+#endif
 
 const char *MyMesh::getNodeName() {
   return _prefs.node_name;
@@ -1622,6 +1810,25 @@ void MyMesh::handleCmdFrame(size_t len) {
     cmd_frame[len] = 0; // ensure null terminator in password
     if (recipient) {
       uint32_t est_timeout;
+#ifdef WITH_ATALAYA_EDGE
+      if (const uint32_t wait = _atalaya.loginOpen(pub_key)) {
+        // Two logins at once with one node: nobody could tell whose reply it is. This one goes next.
+        clearPendingReqs();
+        _held_login.waiting = true;
+        memcpy(_held_login.key, pub_key, PUB_KEY_SIZE);
+        StrHelper::strncpy(_held_login.password, password, sizeof(_held_login.password));
+        const bool flood = recipient->out_path_len == OUT_PATH_UNKNOWN;
+        const uint32_t airtime = _radio->getEstAirtimeFor(64);
+        est_timeout = wait + (flood ? calcFloodTimeoutMillisFor(airtime) : calcDirectTimeoutMillisFor(airtime, recipient->out_path_len));
+        out_frame[0] = RESP_CODE_SENT;
+        out_frame[1] = flood ? 1 : 0;
+        memcpy(&out_frame[2], pub_key, 4);
+        memcpy(&out_frame[6], &est_timeout, 4);
+        _serial->writeFrame(out_frame, 10);
+        return;
+      }
+      _login_sent_at = millis();
+#endif
       int result = sendLogin(*recipient, password, est_timeout);
       if (result == MSG_SEND_FAILED) {
         writeErrFrame(ERR_CODE_TABLE_FULL);
@@ -2176,6 +2383,9 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
     char sub_reply[161];
     sub_reply[0] = 0;
     bool handled = NodeDiagCLI::handleCommand(sender_timestamp, command, sub_reply, *this);
+#ifdef WITH_ATALAYA_EDGE
+    if (!handled) handled = _atalaya.handleCommand(command, local, sub_reply, sizeof(sub_reply));
+#endif
 #ifdef WITH_MQTT_BRIDGE
     if (!handled) handled = _observer.handleCommand(sender_timestamp, command, sub_reply);
 #endif
@@ -2696,6 +2906,10 @@ void MyMesh::loop() {
   BaseChatMesh::loop();
 #ifdef WITH_MQTT_BRIDGE
   _observer.loop();
+#endif
+#ifdef WITH_ATALAYA_EDGE
+  _atalaya.loop();
+  sendHeldLogin();
 #endif
 
   if (_cli_rescue) {
