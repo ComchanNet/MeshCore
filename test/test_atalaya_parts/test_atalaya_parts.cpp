@@ -312,6 +312,92 @@ TEST(Messages, RoundsWhatAFloatAdds) {
   EXPECT_TRUE(doc["settingsError"].is<const char*>());
 }
 
+// The replies of ESP32Board::otaCheck() and otaFromManifestImpl(), as they are.
+TEST(Update, ReadsWhatACheckFound) {
+  UpdateFacts f;
+  for (const char* r : {"OTA check started; read again in a few seconds", "OTA check running; read again in a few seconds",
+                        "ERR: OTA update busy; retry check later"}) {
+    EXPECT_FALSE(readUpdateCheck(r, 5000, f)) << r;
+    EXPECT_TRUE(f == UpdateFacts()) << r;
+  }
+  EXPECT_TRUE(readUpdateCheck("[3s ago] update available: v1.19.0.1 (1111111) -> v1.19.0.2 (5acfdd7) (1 behind)", 5000, f));
+  EXPECT_STREQ(f.version, "v1.19.0.2");
+  EXPECT_FALSE(f.cable);
+  EXPECT_EQ(f.checked_at, 5000);
+
+  EXPECT_TRUE(readUpdateCheck("[0s ago] ERR: manifest HTTP 404", 6000, f));
+  EXPECT_STREQ(f.problem, "manifest HTTP 404");
+  EXPECT_STREQ(f.version, "v1.19.0.2");   // still the last it knows
+  EXPECT_EQ(f.checked_at, 5000);
+
+  EXPECT_TRUE(readUpdateCheck("update available: v1.19.0 (1111111) -> v1.20.0.1 (5acfdd7) (new base) [partition change: cable flash]", 7000, f));
+  EXPECT_STREQ(f.version, "v1.20.0.1");
+  EXPECT_TRUE(f.cable);
+  EXPECT_STREQ(f.problem, "");
+
+  EXPECT_TRUE(readUpdateCheck("update available: 1111111 -> 5acfdd7", 8000, f));   // builds without a version
+  EXPECT_STREQ(f.version, "5acfdd7");
+  EXPECT_FALSE(f.cable);
+  EXPECT_TRUE(readUpdateCheck(("update available: v1 (1) -> v" + std::string(60, '9') + " (2)").c_str(), 8000, f));
+  EXPECT_EQ(strlen(f.version), sizeof(f.version) - 1);
+
+  EXPECT_TRUE(readUpdateCheck("up to date: v1.20.0.1 (5acfdd7)", 9000, f));
+  EXPECT_STREQ(f.version, "");
+  EXPECT_EQ(f.checked_at, 9000);
+}
+
+TEST(Update, LooksAWhileAfterTheStartAndThenNowAndAgain) {
+  UpdateWatch w;
+  UpdateFacts f;
+  uint32_t now = UINT32_MAX - 1000;   // the clock wraps meanwhile
+  EXPECT_FALSE(w.due(now, 0));
+  EXPECT_FALSE(w.due(now + UpdateWatch::kFirstMs - 1, 0));
+  EXPECT_TRUE(w.due(now += UpdateWatch::kFirstMs, 0));
+  w.took("OTA check started; read again in a few seconds", now, 1, f);
+  EXPECT_FALSE(w.due(now + 1000, 0));
+  EXPECT_TRUE(w.due(now += UpdateWatch::kPollMs, 0));
+  w.took("[1s ago] ERR: manifest HTTP 404", now, 1, f);
+  EXPECT_FALSE(w.due(now + UpdateWatch::kAgainMs - 1, 0));
+  EXPECT_TRUE(w.due(now += UpdateWatch::kAgainMs, 0));
+  w.took("up to date: v1 (1)", now, 1, f);
+  EXPECT_FALSE(w.due(now + UpdateWatch::kEveryMs - 1, 0));
+  EXPECT_TRUE(w.due(now + UpdateWatch::kEveryMs, 0));
+  EXPECT_TRUE(w.due(now + 30u * 24 * 3600000, 0));   // it was offline for a month
+
+  EXPECT_TRUE(w.due(now + 5, 2));   // `ota branch beta`
+  w.took("up to date: v1 (1)", now + 5, 1, f);
+  EXPECT_FALSE(w.due(now + 6, 2));
+  w.soon(now + 10);
+  EXPECT_TRUE(w.due(now + 10 + UpdateWatch::kPollMs, 2));
+}
+
+TEST(Update, IsReportedWithTheRadio) {
+  RadioFacts r;
+  JsonDocument doc;
+  writeHello(doc.to<JsonObject>(), r, true, false);
+  EXPECT_TRUE(doc["device"]["radio"]["update"].isNull());   // a build that cannot
+  EXPECT_EQ(doc["device"]["features"].size(), 1u);
+
+  RadioFacts before = r;
+  r.update.able = true;
+  strcpy(r.update.version, "v1.19.0.2");
+  r.update.checked_at = 1800000000000LL;
+  EXPECT_FALSE(r == before);
+  writeHello(doc.to<JsonObject>(), r, true, true);
+  std::string text;
+  serializeJson(doc["device"]["radio"]["update"], text);
+  EXPECT_EQ(text, "{\"version\":\"v1.19.0.2\",\"checkedAt\":1800000000000}");
+  EXPECT_EQ(doc["device"]["features"][1], "update");
+
+  r.update.cable = true;
+  strcpy(r.update.failed, "no space");
+  strcpy(r.update.problem, "manifest HTTP 404");
+  writeRadioInfo(doc.to<JsonObject>(), r, 0);
+  EXPECT_EQ(doc["update"]["cable"], true);
+  EXPECT_EQ(doc["update"]["failed"], "no space");
+  EXPECT_EQ(doc["update"]["checkError"], "manifest HTTP 404");
+}
+
 // Every block has guard bytes behind it, as the ESP32 puts them, and must come back wiped.
 struct GuardedMemory : WipedMemory {
   std::vector<std::pair<uint8_t*, size_t>> blocks;

@@ -20,7 +20,8 @@ public:
   virtual void drainObserverOutbound(uint32_t timeout_ms) = 0;  // flush queued TX before an OTA
   // Other TLS clients let go of the network before the flash. False: one did not, do not flash.
   virtual bool pauseForObserverOta() { return true; }
-  virtual void resumeAfterObserverOta() { }   // only reached when the flash did not happen
+  // Only reached when the flash did not happen. `why`: a reply of the console.
+  virtual void resumeAfterObserverOta(const char* why) { (void)why; }
 };
 
 class CompanionObserver : public ObserverCallbacks {
@@ -52,6 +53,12 @@ public:
   // False: they could not be saved, and nothing changed.
   bool replacePrefs(const MQTTPrefs& next, uint8_t slots);
   static int maxBrokers();   // MQTT connections this board holds at once
+  // For a host that updates the device without the console. canUpdate(): this build knows where its
+  // firmware comes from. checkForUpdate() is `ota check`, startUpdate() the end of `ota update`.
+  static bool canUpdate();
+  uint8_t updateChannel() const { return *_ota_channel; }
+  void checkForUpdate(char* reply);
+  void startUpdate();
   bool configHeld() const { return _config.isHeld(); }
   bool isBridgeRunning() const;
   int queueSize() const;
@@ -93,6 +100,7 @@ private:
   uint8_t* _ota_channel;
   unsigned long _ota_update_at = 0;   // deferred `ota update` fire time (0 = none)
   uint8_t _ota_update_channel = 0;    // channel `ota update` checked; `ota branch` cannot retarget it
+  char _ota_failure[161] = {0};       // why the last update did not happen
   ObserverConfig _config;
   FILESYSTEM* _fs = nullptr;
   MQTTBridge* _bridge = nullptr;

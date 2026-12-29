@@ -20,14 +20,19 @@ static LineRule rule(const char* line) {
 
 TEST(SelfPolicy, RefusesWhatAtalayaMustNotDo) {
   for (const char* line : {"poweroff", " shutdown ", "ab|poweroff", "ab|cd| shutdown", "set atalaya.enabled off", "xx|set atalaya.key y",
-                           "ota update", "ota check", "ping 1.1.1.1", "tls.bundletest x", "test link.stall", "", "   ", "get name\nreboot"}) {
+                           "ota update", "ab|ota update", "ota updatenow", "ping 1.1.1.1", "tls.bundletest x", "test link.stall", "", "   ", "get name\nreboot"}) {
     EXPECT_EQ(rule(line), LineRule::Refuse) << line;
   }
   for (const char* line : {"reboot", " reboot ", "ab|reboot", "ab|cd|reboot"}) EXPECT_EQ(rule(line), LineRule::Restart) << line;
-  for (const char* line : {"get name", "set name reboot", "get atalaya.status", "ota branch", "set wifi.pwd a|b", "get radio", "a|b"})
+  for (const char* line : {"get name", "set name reboot", "get atalaya.status", "ota check", "ota branch", "set wifi.pwd a|b", "get radio", "a|b"})
     EXPECT_EQ(rule(line), LineRule::Run) << line;
   EXPECT_EQ(rule(std::string(160, 'a').c_str()), LineRule::Run);
   EXPECT_EQ(rule(std::string(161, 'a').c_str()), LineRule::Refuse);
+}
+
+TEST(SelfPolicy, KnowsWhatOnlyReads) {
+  for (const char* line : {"ver", "get name", "ota check"}) EXPECT_TRUE(readsOnly(line)) << line;
+  for (const char* line : {"ota branch beta", "ota update", "set name x", "reboot"}) EXPECT_FALSE(readsOnly(line)) << line;
 }
 
 TEST(SelfPolicy, ReadsReplies) {
@@ -76,6 +81,39 @@ struct Device : StepRunner {
     return JsonDocument();
   }
 };
+
+TEST(Commands, UpdatesOnlyToFirmwareItFound) {
+  Device d;
+  UpdateFacts found;
+  const auto update = [&](const std::string& id) { d.add(id, R"([{"kind":"update"}])"); return d.run(); };
+  EXPECT_EQ(update(kA)["status"], "failed");   // it was never told
+  d.commands.setUpdate(&found);
+  EXPECT_STREQ(update(kB)["error"], "This firmware cannot update itself.");
+  found.able = true;
+  EXPECT_STREQ(update("2" + kA.substr(1))["error"], "This device knows of no newer firmware.");
+  strcpy(found.version, "v1.19.0.2");
+  found.cable = true;
+  JsonDocument r = update("3" + kA.substr(1));
+  EXPECT_EQ(r["results"][0]["code"], "unsupported");
+  EXPECT_FALSE(d.restart);
+  found.cable = false;
+
+  // Its owner lets Atalaya only read it.
+  d.commands.allow(SelfAccess::Read, true);
+  EXPECT_EQ(update("4" + kA.substr(1))["status"], "failed");
+  EXPECT_FALSE(d.restart);
+  d.commands.allow(SelfAccess::Full, true);
+
+  EXPECT_EQ(update("5" + kA.substr(1))["status"], "succeeded");
+  EXPECT_TRUE(d.restart);
+  EXPECT_TRUE(d.commands.restartUpdates());
+  EXPECT_TRUE(d.ran.empty());   // nothing for the console
+
+  d.add("6" + kA.substr(1), R"([{"kind":"reboot"}])");
+  d.run();
+  EXPECT_TRUE(d.restart);
+  EXPECT_FALSE(d.commands.restartUpdates());
+}
 
 TEST(Commands, RunsTheStepsInOrder) {
   Device d;

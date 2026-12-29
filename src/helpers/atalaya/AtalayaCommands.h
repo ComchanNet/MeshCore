@@ -28,6 +28,8 @@ class Commands {
   // What the owner lets Atalaya do to this device, and whether it may reach others through it.
   void allow(SelfAccess self, bool nodes) { _self_access = self; _nodes_allowed = nodes; }
   void setSelf(const char* public_key) { _operation.setSelf(public_key); }
+  // What is known about newer firmware. It outlives this object.
+  void setUpdate(const UpdateFacts* update) { _update = update; }
 
   // Takes a request whose id copyUuid() accepted. One that is here already keeps its place.
   int add(const char* id, JsonObjectConst request, uint32_t now) {
@@ -125,7 +127,7 @@ class Commands {
 
   // Does what can be done now. Returns the type of a message to send, whose payload it has written
   // (without the radio's id where the message has one), or null. `restart`: the command asked for a
-  // restart, to be done once the server has the result.
+  // restart, to be done once the server has the result. With new firmware if restartUpdates().
   const char* pump(StepRunner& runner, uint32_t now, JsonObject out, bool& restart) {
     restart = false;
     expireSecrets(now);
@@ -169,6 +171,8 @@ class Commands {
     return job().for_other_node ? onNode(op, answered, now, runner, out, restart)
                                 : onDevice(op, answered, now, runner, out, restart);
   }
+
+  bool restartUpdates() const { return _updates; }
 
  private:
   static const uint8_t kRemembered = 32;
@@ -233,7 +237,7 @@ class Commands {
     _phase = job().for_other_node ? Phase::Reaching : Phase::Running;
     _index = 0;
     _attempt = 0;
-    _begun = _restart = _paused = _has_route = false;
+    _begun = _restart = _updates = _paused = _has_route = false;
     _route_error = nullptr;
     _optional_timeouts = 0;
     _results.clear();
@@ -410,6 +414,17 @@ class Commands {
       give(runner);
     } else if (strcmp(kind, "reboot") == 0) {
       askRestart(now);
+    } else if (strcmp(kind, "update") == 0) {
+      const char* why = !_update || !_update->able ? "This firmware cannot update itself."
+                        : !_update->version[0]     ? "This device knows of no newer firmware."
+                        : _update->cable           ? "This update needs a cable: it changes how the flash is laid out."
+                                                   : nullptr;
+      if (why) {
+        addFailure(now, "unsupported", why);
+        return end(now, "failed", why, runner, out, restart);
+      }
+      _updates = true;
+      askRestart(now);
     } else {
       const char* why = "This device's firmware cannot do this yet.";
       addFailure(now, "unsupported", why);
@@ -553,6 +568,8 @@ class Commands {
   uint32_t _paused_at = 0;
   bool _has_progress = false;   // the last result is still to be reported
   bool _restart = false;
+  bool _updates = false;        // with new firmware
+  const UpdateFacts* _update = nullptr;
   uint16_t _from = 0, _listed = 0;
   uint8_t _key[kNodeKeySize] = {0};
   bool _key_known = false;

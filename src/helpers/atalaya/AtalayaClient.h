@@ -11,6 +11,7 @@
 #include "AtalayaLinkPolicy.h"
 #include "AtalayaMessages.h"
 #include "AtalayaSettings.h"
+#include "AtalayaUpdate.h"
 
 class CompanionObserver;
 namespace atalaya { struct SlotOwners; }
@@ -56,7 +57,8 @@ class AtalayaClient {
 
   // Closes the connection and waits until its memory is free. False: it took too long.
   bool pause();
-  void resume();
+  // `failed`: why the firmware update it was paused for did not happen.
+  void resume(const char* failed);
 
  private:
   struct Runtime;
@@ -64,6 +66,7 @@ class AtalayaClient {
   void set(const char* what, char* reply, size_t size);
   void get(const char* what, char* reply, size_t size);
   void describe();
+  void lookForUpdate();
   void runStep();
   void applyBrokers(const atalaya::BrokerSet& want);
   void describeBrokers();
@@ -97,10 +100,15 @@ class AtalayaClient {
 
   // The command that asked for a restart, and the one that asked for the last (written in begin()).
   std::atomic<bool> _restart{false};
+  std::atomic<bool> _restart_updates{false};   // with new firmware
   char _restart_command[atalaya::kUuidSize] = {0};
   char _last_restart[atalaya::kUuidSize] = {0};
 
   std::atomic<bool> _keep_repeaters{false};
+
+  // Newer firmware, for loop() only: the task sees it in _radio.
+  atalaya::UpdateFacts _update;
+  atalaya::UpdateWatch _update_watch;
 
   // Brokers from the task, under _lock and only until loop() took them: they hold passwords.
   atalaya::BrokerSet* _want = nullptr;

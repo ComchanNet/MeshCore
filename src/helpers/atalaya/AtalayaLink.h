@@ -47,6 +47,9 @@ class LinkHost : public StepRunner {
   // The device restarts soon after this. `command_id`: the command that asked for it, which
   // lastRestart() still knows afterwards (empty: none), so that it is not done a second time.
   virtual void restart(const char* command_id) = 0;
+  // The same with new firmware, which it fetches first. When that fails, it goes on without a
+  // restart, and RadioFacts say why.
+  virtual void update(const char* command_id) = 0;
   virtual void lastRestart(char command_id[kUuidSize]) = 0;
   // The radio is to add only repeaters to its contacts by itself, and to replace the oldest contact
   // when the list is full. Contacts it has stay.
@@ -122,6 +125,7 @@ class Link {
   char _restart_command[kUuidSize];
   char _restart_result[kUuidSize];
   uint32_t _restart_at = 0;
+  bool _restart_updates = false;
   uint32_t _brokers_number = 0;   // of the last report
   uint32_t _brokers_at = 0;
   bool _welcomed = false;

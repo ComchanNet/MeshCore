@@ -153,7 +153,7 @@ public:
 #endif
 #ifdef WITH_ATALAYA_EDGE
   bool pauseForObserverOta() override { return _atalaya.pause(); }
-  void resumeAfterObserverOta() override { _atalaya.resume(); }
+  void resumeAfterObserverOta(const char* why) override { _atalaya.resume(why); }
   void describeRadio(atalaya::RadioFacts& facts) override;
   void keepRepeaters() override;
   void readStats(atalaya::DeviceStats& stats) override;

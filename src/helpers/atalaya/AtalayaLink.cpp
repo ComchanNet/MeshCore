@@ -14,6 +14,7 @@ const uint32_t kMinEpochSecs = 1700000000;
 Link::Link(LinkHost& host, Socket& socket, char* in, char* out, char* outbox)
     : _host(host), _socket(socket), _in(in), _out(out), _commands(host.jsonAllocator()) {
   _outbox.begin(outbox, kBufferBytes);
+  _commands.setUpdate(&_radio.update);
   _radio_id[0] = _restart_command[0] = _restart_result[0] = 0;
 }
 
@@ -171,7 +172,7 @@ void Link::online() {
     RadioFacts shown = _radio;
     if (_settings.self != SelfAccess::Full) shown.max_brokers = 0;   // its slots are not for Atalaya
     _commands.setSelf(_radio.public_key);
-    writeHello(begin(doc, "hello"), shown, _settings.nodes);
+    writeHello(begin(doc, "hello"), shown, _settings.nodes, shown.update.able && _settings.self == SelfAccess::Full);
     if (!send(doc)) { setState(LinkState::Connecting, "the connection was lost"); return; }
   }
 
@@ -188,7 +189,7 @@ void Link::online() {
       if (_welcomed) {
         if (_heartbeat.pingDue(now)) ok = sendEmpty("ping");
         if (ok) ok = flushOutbox();
-        if (ok && _host.radioNumber() != _radio_number) {   // renamed, or another frequency
+        if (ok && _host.radioNumber() != _radio_number) {   // renamed, another frequency, newer firmware
           _radio_number = _host.radio(_radio);
           ok = sendRadioStatus();
         }
@@ -394,6 +395,7 @@ bool Link::runCommands() {
     copyUuid(_restart_command, doc["payload"]["commandId"] | "");
     copyUuid(_restart_result, doc["id"] | "");
     _restart_at = _host.millis() + kRestartMs;
+    _restart_updates = _commands.restartUpdates();
   }
   return sendResult(doc);
 }
@@ -424,7 +426,8 @@ bool Link::sendResult(JsonDocument& doc) {
 void Link::restartIfDue() {
   if (!_restart_command[0]) return;
   if (_outbox.holds(_restart_result) && (int32_t)(_host.millis() - _restart_at) < 0) return;
-  _host.restart(_restart_command);
+  if (_restart_updates) _host.update(_restart_command);
+  else _host.restart(_restart_command);
   _restart_command[0] = 0;
 }
 

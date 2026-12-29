@@ -17,6 +17,7 @@
 // It has a small console (a name, some radio settings, a restart) and the MQTT slots of a device,
 // which it fills but never connects. ATALAYA_SETTINGS=af=1,cad=off adds or changes settings.
 // ATALAYA_SELF=read or off is `set atalaya.self`.
+// ATALAYA_UPDATE=v1.20.0 is newer firmware it found. ATALAYA_UPDATE_FAILS=<why>: it cannot install it.
 #define WITH_MQTT_BRIDGE 1
 #define PROGMEM
 #include <arpa/inet.h>
@@ -56,6 +57,7 @@ struct Computer : LinkHost, Socket {
   bool answered = false;
   StepReply answer;
   std::string restarted_for;
+  uint32_t updating_until = 0;
   MQTTPrefs prefs;
   SlotOwners owners;
   BrokerReport report_now;
@@ -150,7 +152,6 @@ struct Computer : LinkHost, Socket {
     printf("%s\n", now.c_str());
     fflush(stdout);
   }
-  bool paused() override { return false; }
   struct Memory : WipedMemory {
     void* take(size_t size) override { return malloc(size); }
     void give(void* block) override { free(block); }
@@ -218,6 +219,22 @@ struct Computer : LinkHost, Socket {
     restarted_for = id;
     printf("restart\n");
     fflush(stdout);
+  }
+  // Away for a moment, as while it installs, and back with the other firmware or the reason.
+  void update(const char* id) override {
+    say("update");
+    restarted_for = id;
+    updating_until = millis() + 300;
+  }
+  bool paused() override {
+    if (!updating_until) return false;
+    if ((int32_t)(millis() - updating_until) < 0) return true;
+    updating_until = 0;
+    const char* fails = getenv("ATALAYA_UPDATE_FAILS");
+    if (fails) copyText(facts.update.failed, sizeof(facts.update.failed), fails);
+    else { copyText(facts.firmware, sizeof(facts.firmware), facts.update.version); facts.update.version[0] = 0; }
+    facts_number++;
+    return false;
   }
   void lastRestart(char id[kUuidSize]) override { snprintf(id, kUuidSize, "%s", restarted_for.c_str()); }
   void keepRepeaters() override {
@@ -308,6 +325,11 @@ int main() {
   r.max_contacts = 350;
   r.add_chat = r.add_repeater = true;
   r.max_brokers = 5;
+  if (const char* newer = getenv("ATALAYA_UPDATE")) {
+    r.update.able = true;
+    copyText(r.update.version, sizeof(r.update.version), newer);
+    r.update.checked_at = computer.epochMillis();
+  }
   parseSelfAccess(env("ATALAYA_SELF", "full"), computer.set.self);
   computer.set.nodes = strcmp(env("ATALAYA_NODES", "on"), "off") != 0;
   computer.mesh.delay_ms = 20;

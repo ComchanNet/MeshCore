@@ -2,7 +2,8 @@
 
 #include <ArduinoJson.h>
 #include <stdint.h>
-#include "../UTF8Helpers.h"
+#include "AtalayaText.h"
+#include "AtalayaUpdate.h"
 
 // What the edge says to Atalaya, as its protocol package (packages/protocol) defines it. Pure.
 namespace atalaya {
@@ -27,6 +28,7 @@ struct RadioFacts {
   bool overwrite_oldest = false;
   uint8_t path_hash_size = 1;
   uint8_t max_brokers = 0;     // MQTT connections it can hold at once, 0 without MQTT
+  UpdateFacts update;
 
   // Whether its contact list is kept as Atalaya wants it: see LinkHost::keepRepeaters().
   bool keepsRepeaters() const { return add_repeater && !add_chat && !add_room && !add_sensor && overwrite_oldest; }
@@ -37,29 +39,9 @@ struct RadioFacts {
            bw_khz == o.bw_khz && sf == o.sf && cr == o.cr && tx_power_dbm == o.tx_power_dbm &&
            max_contacts == o.max_contacts && add_chat == o.add_chat && add_repeater == o.add_repeater &&
            add_room == o.add_room && add_sensor == o.add_sensor && overwrite_oldest == o.overwrite_oldest &&
-           path_hash_size == o.path_hash_size && max_brokers == o.max_brokers;
+           path_hash_size == o.path_hash_size && max_brokers == o.max_brokers && update == o.update;
   }
 };
-
-// Copies text so that it is valid in a JSON text frame. A name cut in the middle of a character, or
-// a control character, would make the server close the connection, over and over. `lines`: a console
-// reply, which may have more than one.
-inline void copyText(char* out, size_t size, const char* text, bool lines = false) {
-  if (size == 0) return;
-  size_t used = 0;
-  while (*text && used + 1 < size) {
-    if (((uint8_t)*text < 0x20 || *text == 0x7F) && !(lines && *text == '\n')) { out[used++] = ' '; text++; continue; }
-    // The length of one whole character, 0 when it is broken here.
-    size_t n = 0;
-    for (size_t max = 1; max <= 4 && !n; max++) n = mesh::validUtf8PrefixLength(text, max);
-    if (n == 0) { out[used++] = '?'; text++; continue; }
-    if (used + n >= size) break;
-    memcpy(out + used, text, n);
-    used += n;
-    text += n;
-  }
-  out[used] = 0;
-}
 
 // Copies an id from the server. False unless it looks like a UUID, which the server requires back.
 inline bool copyUuid(char out[kUuidSize], const char* id) {
@@ -112,9 +94,18 @@ inline void writeRadioInfo(JsonObject info, const RadioFacts& r, uint8_t wanted_
   if (wanted_hash_size && wanted_hash_size != r.path_hash_size) {
     info["settingsError"] = "This firmware does not take the path hash size from Atalaya yet.";
   }
+  if (r.update.able) {
+    JsonObject update = info["update"].to<JsonObject>();
+    if (r.update.version[0]) update["version"] = r.update.version;
+    if (r.update.cable) update["cable"] = true;
+    if (r.update.checked_at) update["checkedAt"] = r.update.checked_at;
+    if (r.update.problem[0]) update["checkError"] = r.update.problem;
+    if (r.update.failed[0]) update["failed"] = r.update.failed;
+  }
 }
 
-inline void writeHello(JsonObject p, const RadioFacts& r, bool nodes) {
+// `updates`: Atalaya may update this device.
+inline void writeHello(JsonObject p, const RadioFacts& r, bool nodes, bool updates) {
   p["protocolVersion"] = kProtocolVersion;
   p["agentVersion"] = r.firmware;
   p["technologies"].to<JsonArray>().add("meshcore");
@@ -126,6 +117,7 @@ inline void writeHello(JsonObject p, const RadioFacts& r, bool nodes) {
   device["board"] = r.board;
   JsonArray features = device["features"].to<JsonArray>();
   if (nodes) features.add("nodes");   // commands to other nodes, and reports of those it hears
+  if (updates) features.add("update");   // the operation of that name
   device["maxFrameBytes"] = kMaxFrameBytes;
   device["maxOperations"] = kMaxOperations;
   if (r.max_brokers) {   // what one of its MQTT slots holds (MQTTPrefs)

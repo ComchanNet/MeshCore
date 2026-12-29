@@ -131,6 +131,13 @@ struct AtalayaClient::Runtime : LinkHost, Socket {
   void restart(const char* command_id) override {
     if (c._restart) return;
     strlcpy(c._restart_command, command_id, sizeof(c._restart_command));
+    c._restart_updates = false;
+    c._restart = true;
+  }
+  void update(const char* command_id) override {
+    if (c._restart) return;
+    strlcpy(c._restart_command, command_id, sizeof(c._restart_command));
+    c._restart_updates = true;
     c._restart = true;
   }
   void lastRestart(char command_id[kUuidSize]) override { strcpy(command_id, c._last_restart); }
@@ -205,6 +212,7 @@ void AtalayaClient::begin(RadioSource& source) {
 void AtalayaClient::start() {
   if (_runtime) return;
   TlsTrust::installAllocatorOnce();
+  TlsTrust::allowLongHandshakes();
   // PSRAM only: three buffers this size would starve a board without it.
   char* buffers = (char*)heap_caps_malloc(3 * Link::kBufferBytes, MALLOC_CAP_SPIRAM);
   _want = (BrokerSet*)heap_caps_calloc(1, sizeof(BrokerSet), MALLOC_CAP_SPIRAM);
@@ -251,11 +259,17 @@ void AtalayaClient::loop() {
     Preferences store;
     if (store.begin(kStore, false)) store.putString(kStoreRestart, _restart_command);
     store.end();
-    _source->restartDevice();   // does not return
+    if (_restart_updates) {
+      _update.failed[0] = 0;
+      _source->observer().startUpdate();   // soon: pause() follows, and resume() if it fails
+    } else {
+      _source->restartDevice();   // does not return
+    }
     _restart = false;
   }
   if (_radio_number != 0 && millis() - _described_at < kDescribeMs) return;
   _described_at = millis();
+  lookForUpdate();
   describe();
   describeBrokers();
 }
@@ -264,11 +278,25 @@ void AtalayaClient::describe() {
   RadioFacts now;
   _source->describeRadio(now);
   now.max_brokers = CompanionObserver::maxBrokers();
+  now.update = _update;
   // Only this task writes _radio, so it can read it without the lock.
   if (_radio_number != 0 && now == _radio) return;
   Guard g(_lock);
   _radio = now;
   _radio_number++;
+}
+
+void AtalayaClient::lookForUpdate() {
+  CompanionObserver& observer = _source->observer();
+  _update.able = CompanionObserver::canUpdate();
+  if (!_update.able || observer.isDeferredOtaUpdatePending()) return;
+  { Guard g(_lock); if (_status.state != LinkState::Online) return; }
+  if (!_update_watch.due(millis(), observer.updateChannel())) return;
+  char reply[161] = "";
+  observer.checkForUpdate(reply);   // answers at once: the check runs in a task of its own
+  struct timeval tv;
+  gettimeofday(&tv, nullptr);
+  _update_watch.took(reply, millis(), (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000, _update);
 }
 
 void AtalayaClient::runStep() {
@@ -280,7 +308,10 @@ void AtalayaClient::runStep() {
   }
   _step_reply = StepReply();
   switch (_step.kind) {
-    case Step::Line: _step_reply.known = _source->runLine(_step.line, _step_reply.text); break;
+    case Step::Line:
+      _step_reply.known = _source->runLine(_step.line, _step_reply.text);
+      if (strncmp(_step.line, "ota ", 4) == 0) _update_watch.soon(millis());
+      break;
     case Step::Status: _source->readStats(_step_reply.stats); break;
     case Step::Nodes:
       _source->airNodes(_step.from, _mesh->page);
@@ -415,7 +446,12 @@ bool AtalayaClient::pause() {
   return true;
 }
 
-void AtalayaClient::resume() { _paused = false; }
+void AtalayaClient::resume(const char* failed) {
+  if (strncmp(failed, "OK", 2) == 0) _update_watch.soon(millis());   // up to date after all
+  else copyText(_update.failed, sizeof(_update.failed), withoutErr(failed));
+  if (_runtime) describe();   // before it connects again
+  _paused = false;
+}
 
 bool AtalayaClient::handleCommand(const char* command, bool local, char* reply, size_t size) {
   const bool setting = strncmp(command, "set atalaya.", 12) == 0;

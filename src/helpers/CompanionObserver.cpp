@@ -86,13 +86,15 @@ void CompanionObserver::loop() {
 #ifdef OTA_MANIFEST_BASE
   if (_ota_update_at && (long)(millis() - _ota_update_at) >= 0) {   // deferred `ota update`
     _ota_update_at = 0;
+    strcpy(_ota_failure, "ERR: the MQTT connections did not close in time");   // unless it gets further
     if (_host.pauseForObserverOta()) {
       // Strict: a stopped bridge whose last stop timed out also blocks the flash.
       _bridge_ctl.runOta(*this, _bridge, true);
     } else {
+      strcpy(_ota_failure, "ERR: the Atalaya connection did not close in time");
       Serial.println("OTA: aborted, the Atalaya connection did not close in time");
     }
-    _host.resumeAfterObserverOta();
+    _host.resumeAfterObserverOta(_ota_failure);
   }
 #endif
 }
@@ -110,7 +112,28 @@ bool CompanionObserver::isOtaInProgress() {
 }
 
 bool CompanionObserver::flashFromManifest(char* reply) {
-  return _board.otaFromManifest(ota_resolve_base(_ota_update_channel), _firmware_version, false, reply);
+  const bool done = _board.otaFromManifest(ota_resolve_base(_ota_update_channel), _firmware_version, false, reply);
+  StrHelper::strncpy(_ota_failure, reply, sizeof(_ota_failure));
+  return done;
+}
+
+bool CompanionObserver::canUpdate() {
+#if defined(OTA_MANIFEST_BASE) && defined(OTA_VARIANT)
+  return true;
+#else
+  return false;
+#endif
+}
+
+void CompanionObserver::checkForUpdate(char* reply) {
+  _board.otaCheck(*_ota_channel, _firmware_version, reply, false);
+}
+
+void CompanionObserver::startUpdate() {
+  beginDeferredOtaUpdate();
+#if OTA_DISPLAY_FEEDBACK
+  OtaDisplay::begin(OtaDisplay::Source::Manifest);
+#endif
 }
 
 void CompanionObserver::onPacketRx(mesh::Packet* pkt) {

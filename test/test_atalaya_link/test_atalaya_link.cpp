@@ -100,6 +100,9 @@ struct World : LinkHost, Socket {
   bool nextHeard(NodeFacts& o) override { if (heard_nodes.empty()) return false; o = heard_nodes.front(); heard_nodes.erase(heard_nodes.begin()); return true; }
   bool missedNodes() override { const bool m = missed; missed = false; return m; }
   void restart(const char* id) override { restarted = id; restarts++; }
+  std::string updated;
+  int updates = 0;
+  void update(const char* id) override { updated = id; updates++; }
   void lastRestart(char id[kUuidSize]) override { strcpy(id, last_restart.c_str()); }
   int contacts_set = 0;
   void keepRepeaters() override {
@@ -335,6 +338,45 @@ TEST(Link, RefusesAResultThatDoesNotFit) {
   w.runUntil([&] { return w.count("cmd.result") == 1; });
   EXPECT_EQ(w.last("cmd.result")["payload"]["status"], "failed");
   EXPECT_EQ(w.last("cmd.result")["payload"]["results"].size(), 0u);
+}
+
+TEST(Link, UpdatesOnceTheServerHasTheResultAndSaysWhyItFailed) {
+  World w;
+  w.facts.update.able = true;
+  strcpy(w.facts.update.version, "v1.19.0.2");
+  bool answered = false;
+  w.on_message = [&](JsonDocument& d) {
+    if (d["type"] == "hello") {
+      EXPECT_EQ(d["payload"]["device"]["features"][1], "update");
+      w.say("radio.sync", sync(kRadio, kPublicKey));
+      w.say("cmd.request", request(kOther, R"([{"kind":"update","from":"v1.19.0","to":"v1.19.0.2"}])"));
+    }
+    if (d["type"] == "cmd.result") { answered = true; EXPECT_EQ(d["payload"]["status"], "succeeded"); EXPECT_EQ(w.updates, 0); }
+  };
+  w.runUntil([&] { return w.updates == 1; });
+  EXPECT_TRUE(answered);
+  EXPECT_EQ(w.updated, kOther);
+  EXPECT_EQ(w.restarts, 0);
+
+  // It stays away while it installs. When that fails, it comes back with the reason.
+  w.on_message = [](JsonDocument&) {};
+  w.pause = true;
+  const int opened = w.opened;
+  w.link.run();
+  EXPECT_EQ(w.opened, opened);
+  strcpy(w.facts.update.failed, "manifest HTTP 404");
+  w.facts_number++;
+  w.pause = false;
+  w.runUntil([&] { return w.count("hello") == 2; });
+  EXPECT_EQ(w.last("hello")["payload"]["device"]["radio"]["update"]["failed"], "manifest HTTP 404");
+
+  // Its owner lets Atalaya only read it: shown, but nothing to press.
+  World reads;
+  reads.set.self = SelfAccess::Read;
+  reads.facts.update = w.facts.update;
+  reads.runUntil([&] { return reads.count("hello") == 1; });
+  EXPECT_EQ(reads.last("hello")["payload"]["device"]["features"].size(), 1u);
+  EXPECT_EQ(reads.last("hello")["payload"]["device"]["radio"]["update"]["version"], "v1.19.0.2");
 }
 
 TEST(Link, RestartsOnceTheServerHasTheResult) {

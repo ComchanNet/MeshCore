@@ -42,9 +42,9 @@ inline LineRule lineRule(const char* line, const char** why) {
     *why = "Nobody could turn this device on again from Atalaya.";
   } else if (strncmp(line, "set atalaya.", 12) == 0) {
     *why = "The connection to Atalaya is set up only on the device itself: over USB, in the app or in its web client.";
-  } else if (startsWithWord(line, "ota update")) {
-    *why = "This firmware is not updated from Atalaya yet. Use the device's own console.";
-  } else if (startsWithWord(line, "ota check") || startsWithWord(line, "ping") || startsWithWord(line, "tls.bundletest") ||
+  } else if (strncmp(line, "ota update", 10) == 0) {   // the console looks no further either
+    *why = "Atalaya updates this device from its radio's page, when there is newer firmware.";
+  } else if (startsWithWord(line, "ping") || startsWithWord(line, "tls.bundletest") ||
              startsWithWord(line, "test")) {
     *why = "This command stops the radio while it runs. Use the device's own console.";
   }
@@ -53,7 +53,7 @@ inline LineRule lineRule(const char* line, const char** why) {
 
 // Lines that only read, for a device whose owner allows no more.
 inline bool readsOnly(const char* line) {
-  for (const char* known : {"ver", "board", "memory", "gps", "neighbors"}) if (strcmp(line, known) == 0) return true;
+  for (const char* known : {"ver", "board", "memory", "gps", "neighbors", "ota check"}) if (strcmp(line, known) == 0) return true;
   return strncmp(line, "get ", 4) == 0;
 }
 

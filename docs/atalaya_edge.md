@@ -4,11 +4,34 @@ Companion observer firmware can connect to an Atalaya server by itself, without 
 computer beside the radio. The device then shows up in Atalaya as an edge with its own radio.
 
 **State of this version:** it logs in and attaches its radio, and Atalaya can manage the device itself: read and change
-its settings, show its status, use its console, restart it, and choose the MQTT brokers it publishes to. Through its
+its settings, show its status, use its console, restart it, update its firmware, and choose the MQTT brokers it publishes to. Through its
 radio Atalaya also manages your other repeaters.
 
 Built into the Heltec V4 companion observer builds (`heltec_v4_companion_observer_mqtt` and `_web`). It is off until
 you turn it on, and then runs beside the app, the MQTT brokers and the web client.
+
+## Installing it
+
+Download the files from this repository's [releases](https://github.com/ComchanNet/MeshCore/releases). The Atalaya server
+must speak protocol 7. An older one refuses the device, whose status then says `version refused`.
+
+- **The device already runs a companion observer:** flash the file without `merged` over USB. Its settings, contacts and
+  identity stay. The first line makes it start from the place the second one writes to, also after an update over Wi-Fi.
+
+  ```bash
+  esptool.py --chip esp32s3 erase_region 0xe000 0x2000
+  esptool.py --chip esp32s3 write_flash 0x10000 heltec_v4_companion_observer_mqtt-<version>.bin
+  ```
+
+- **Anything else:** flash the `merged` file. It erases some of the settings kept on the device, the Atalaya
+  address and key among them.
+
+  ```bash
+  esptool.py --chip esp32s3 write_flash 0x0 heltec_v4_companion_observer_mqtt-<version>-merged.bin
+  ```
+
+Later versions install over Wi-Fi: from the radio's page in Atalaya, or on the device, where `ota check` says whether
+there is one and `ota update` installs it. These builds take their updates from this repository only. `SHA256SUMS` in each release has the checksums.
 
 ## Setting it up
 
@@ -39,9 +62,14 @@ device is lost.
 ## What Atalaya can do
 
 - **Settings and console.** Its lines run like those of a remote admin, one at a time, between the radio's own work.
-  Passwords are not shown to it. The device refuses `set atalaya.*`, `poweroff` and `shutdown`, `ota update`, and lines
-  that would hold up the radio (`ping`, `ota check`, `tls.bundletest`, `test ...`).
+  Passwords are not shown to it. The device refuses `set atalaya.*`, `poweroff` and `shutdown`, `ota update` (see below),
+  and lines that would hold up the radio (`ping`, `tls.bundletest`, `test ...`).
 - **Restart.** It restarts once Atalaya has the answer, or 10 seconds later, and never twice for one command.
+- **Firmware updates.** The device looks for newer firmware two minutes after it connects and then every six hours, or an
+  hour after it could not look, and tells Atalaya. It installs nothing by itself. When Atalaya asks for the update, the
+  device answers, closes its connections, installs it and restarts, which takes about two minutes. If that fails it goes on
+  with the firmware it has and says why. With `atalaya.self read` Atalaya sees that there is one but cannot install it.
+  Only release builds look: one you build with `pio run` does not know where its firmware comes from.
 - **MQTT brokers.** They go into slots that are empty. A slot you set yourself is never changed, and one you change
   after Atalaya filled it is yours from then on. They keep publishing while Atalaya is away, also after a restart.
   `set atalaya.enabled off`, `set atalaya.self read` or `off`, and revoking the key in Atalaya empty them. What is
@@ -82,6 +110,7 @@ the `test/test_atalaya_*` suites.
   sends one thing at a time on the mesh loop and picks out its own replies. `MyMesh` offers it each reply first.
 - `AtalayaBrokerSlots` decides which MQTT slot a broker goes into, and which slots are Atalaya's.
 - `AtalayaClient` is the ESP32 part: settings in NVS, the task, TLS and the console commands. It runs on the mesh loop.
+- `AtalayaUpdate` reads what `ota check` answers and says when to look again. The update itself is that of `ota update`.
 - `TlsTrust` (`src/helpers/esp32/`) loads the CA bundle once for every TLS client, MQTT included.
 
 `pio run -e native_atalaya_device` builds the same connection as a program for your computer, which Atalaya's own tests
