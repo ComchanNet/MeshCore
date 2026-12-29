@@ -5,6 +5,7 @@
 #include <Arduino.h>
 #include <WiFiClientSecure.h>
 #include <esp_heap_caps.h>
+#include <esp_task_wdt.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <mbedtls/platform.h>
@@ -33,6 +34,16 @@ inline void installAllocatorOnce() {
   installed = true;
 #if defined(BOARD_HAS_PSRAM)
   mbedtls_platform_set_calloc_free(psramFirstCalloc, heap_caps_free);
+#endif
+}
+
+// Checking a server's certificates takes seconds of calculation without a pause, and the watchdog
+// restarts the device once core 0 has not been idle for 5 seconds. A long chain, or two connections made
+// at the same time, take longer than that. So whoever adds a TLS client on core 0 to the MQTT bridge's
+// calls this first.
+inline void allowLongHandshakes() {
+#if ESP_ARDUINO_VERSION_MAJOR < 3
+  esp_task_wdt_init(30, true);
 #endif
 }
 

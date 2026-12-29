@@ -27,8 +27,57 @@
 #include <esp_ota_ops.h>
 #include <esp_image_format.h>
 #include "OtaChannel.h"
+#include "esp32/TlsTrust.h"
 #include "OtaCheckPolicy.h"
 #include <atomic>
+
+// OTA_HTTPS_REDIRECTS: the manifests are on a host that serves them over HTTPS only and answers with
+// redirects, as GitHub releases do. `ota check` then uses TLS too, which needs a bigger stack, and takes
+// memory that boards without PSRAM lack beside the MQTT bridge. So it is for builds with PSRAM.
+#if defined(OTA_HTTPS_REDIRECTS)
+#if !defined(BOARD_HAS_PSRAM)
+#error "OTA_HTTPS_REDIRECTS needs PSRAM"
+#endif
+static const uint32_t kOtaCheckStack = 16384;
+#else
+static const uint32_t kOtaCheckStack = 8192;
+#endif
+
+// A TLS client that gives up on a server that went quiet. The update library tries a read 300 times and
+// each try waits for the client's timeout, so a download that stops halfway would keep the device from
+// doing anything else for hours. Here a wait ends after kOtaStallMs and closes the connection, and reads
+// from a closed connection answer at once, so the library gives up 30 seconds later.
+static const uint32_t kOtaStallMs = 30000;
+template <class TlsClient>
+class OtaClient : public TlsClient {
+ public:
+  using TlsClient::readBytes;
+  size_t readBytes(char* buffer, size_t length) override {
+    size_t have = 0;
+    uint32_t last = millis();
+    while (have < length) {
+      const int n = this->read((uint8_t*)buffer + have, length - have);
+      if (n > 0) {
+        have += n;
+        last = millis();
+      } else if (!this->connected()) {
+        break;
+      } else if (millis() - last >= kOtaStallMs) {
+        this->stop();
+        break;
+      } else {
+        delay(1);
+      }
+    }
+    return have;
+  }
+  // The library looks at the file's first byte before it starts, and would wait only a second for it.
+  int peek() override {
+    const uint32_t start = millis();
+    while (this->available() <= 0 && this->connected() && millis() - start < kOtaStallMs) delay(1);
+    return TlsClient::peek();
+  }
+};
 
 static portMUX_TYPE ota_check_mux = portMUX_INITIALIZER_UNLOCKED;
 static struct {
@@ -83,7 +132,7 @@ void ESP32Board::otaCheck(uint8_t channel, const char* current_ver, char reply[]
   portEXIT_CRITICAL(&ota_check_mux);
 
   // Core 0's idle task frees the finished worker's stack and TCB.
-  if (read.start && xTaskCreatePinnedToCore(ota_check_entry, "ota-check", 8192,
+  if (read.start && xTaskCreatePinnedToCore(ota_check_entry, "ota-check", kOtaCheckStack,
                                            nullptr, 1, nullptr, 0) != pdPASS) {
     strcpy(snapshot, "ERR: OTA task spawn failed");
     portENTER_CRITICAL(&ota_check_mux);
@@ -247,14 +296,13 @@ bool ESP32Board::otaFromManifest(const char* manifest_base, const char* current_
   // mesh-receive call chain (it overflows the loopTask canary). Run the work in a
   // dedicated task and block here until it finishes. The stack is freed when the
   // task exits; on a successful update the chip reboots inside it.
-  // `ota check` is plain HTTP, so it takes the smaller stack.
-  static const uint32_t kOtaCheckTaskStack = 8192;
+  // `ota check` takes the smaller stack.
   static const uint32_t kOtaUpdateTaskStack = 24576;
   NetworkLink& network = activeNetworkLink();
   network.lockSwitching();
   OtaTaskArgs args = { this, manifest_base, current_ver, dry_run, reply, false, {false} };
   TaskHandle_t handle = nullptr;
-  const uint32_t stack_bytes = dry_run ? kOtaCheckTaskStack : kOtaUpdateTaskStack;
+  const uint32_t stack_bytes = dry_run ? kOtaCheckStack : kOtaUpdateTaskStack;
   BaseType_t ok = xTaskCreatePinnedToCore(ota_task_entry, "ota", stack_bytes, &args, 5, &handle, 1);
   if (ok != pdPASS) {
     network.unlockSwitching();
@@ -310,9 +358,27 @@ bool ESP32Board::otaFromManifestImpl(const char* manifest_base, const char* curr
   // full config.json.
   char murl[200];
   HTTPClient http;
-  WiFiClientSecure mclient;  // only used for the HTTPS (update) path
+  OtaClient<WiFiClientSecure> mclient;  // only used for the HTTPS (update) path
+#if defined(OTA_HTTPS_REDIRECTS)
+  // The MQTT bridge and others stay up for a check, so it uses the bundle they share.
+  OtaClient<TlsTrust::Client> cclient;
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+#endif
 
   if (dry_run) {
+#if defined(OTA_HTTPS_REDIRECTS)
+    if (!cclient.useBundle()) {
+      strcpy(reply, "ERR: no embedded cert bundle");
+      return false;
+    }
+    TlsTrust::allowLongHandshakes();
+    cclient.setTimeout(15000);
+    snprintf(murl, sizeof(murl), "%s/%s.json", manifest_base, OTA_VARIANT);
+    if (!http.begin(cclient, murl)) {
+      strcpy(reply, "ERR: manifest connect failed");
+      return false;
+    }
+#else
     // `ota check`: fetch over PLAIN HTTP. With no TLS handshake the fetch costs
     // negligible heap, so the check runs with the MQTT bridge UP even on no-PSRAM
     // — where the cert-bundle TLS verify would otherwise exhaust internal heap
@@ -329,6 +395,7 @@ bool ESP32Board::otaFromManifestImpl(const char* manifest_base, const char* curr
       strcpy(reply, "ERR: manifest connect failed");
       return false;
     }
+#endif
   } else {
     // `ota update`: HTTPS. The bridge is torn down for an update so heap is free,
     // and integrity matters because we're about to flash.
@@ -365,7 +432,12 @@ bool ESP32Board::otaFromManifestImpl(const char* manifest_base, const char* curr
     strcpy(reply, "ERR: manifest connect failed");
     return false;
   }
-  stream->setTimeout(20000);  // readBytes honours this, so a slow TLS link != EOF
+  // readBytes honours this, so a slow link != EOF. (An OtaClient has its own limit.)
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  stream->setTimeout(20000);
+#else
+  stream->setTimeout(20);  // seconds here
+#endif
 
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, *stream);
@@ -491,7 +563,7 @@ bool ESP32Board::otaFromManifestImpl(const char* manifest_base, const char* curr
   Serial.print("OTA: downloading "); Serial.println(file_url);
   inhibit_sleep = true;  // keep awake through the flash
 
-  WiFiClientSecure uclient;
+  OtaClient<WiFiClientSecure> uclient;
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
   uclient.setCACertBundle(rootca_crt_bundle_start, bundle_len);
 #else
@@ -502,6 +574,9 @@ bool ESP32Board::otaFromManifestImpl(const char* manifest_base, const char* curr
   // HTTPUpdate overrides the client timeout with its own (default 8 s), shorter than
   // a cold CDN/GitHub fetch of the .bin; size it here instead.
   HTTPUpdate httpUpdate(30000);
+#if defined(OTA_HTTPS_REDIRECTS)
+  httpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+#endif
 
   // Console progress to the USB serial (always on; MESH_DEBUG is off on the default
   // observer profile). Non-capturing lambdas + a file-static decile.
