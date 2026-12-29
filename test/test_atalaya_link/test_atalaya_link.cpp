@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 #include "../../tools/atalaya_device/SimMesh.h"
+#include "helpers/atalaya/AtalayaJsonMemory.h"
 #include "helpers/atalaya/AtalayaLink.h"
 
 using namespace atalaya;
@@ -76,7 +77,12 @@ struct World : LinkHost, Socket {
   uint32_t radioNumber() override { return facts_number; }
   void report(const LinkStatus& s) override { status = s; }
   bool paused() override { return pause; }
-  ArduinoJson::Allocator* jsonAllocator() override { return ArduinoJson::detail::DefaultAllocator::instance(); }
+  // As on a device. The sanitizers watch the ends of the blocks.
+  struct Memory : WipedMemory {
+    void* take(size_t size) override { return malloc(size); }
+    void give(void* block) override { free(block); }
+  } json;
+  ArduinoJson::Allocator* jsonAllocator() override { return &json; }
 
   bool startStep(const Step& s) override { if (sim) return sim->start(s); if (step_waiting) return false; step_waiting = true; step = s; return true; }
   bool stepDone(StepReply& r) override {

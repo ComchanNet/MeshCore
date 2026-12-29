@@ -36,6 +36,7 @@
 #include <vector>
 #include "SimMesh.h"
 #include "helpers/atalaya/AtalayaBrokerSlots.h"
+#include "helpers/atalaya/AtalayaJsonMemory.h"
 #include "helpers/atalaya/AtalayaLink.h"
 
 using namespace atalaya;
@@ -150,7 +151,11 @@ struct Computer : LinkHost, Socket {
     fflush(stdout);
   }
   bool paused() override { return false; }
-  ArduinoJson::Allocator* jsonAllocator() override { return ArduinoJson::detail::DefaultAllocator::instance(); }
+  struct Memory : WipedMemory {
+    void* take(size_t size) override { return malloc(size); }
+    void give(void* block) override { free(block); }
+  } json;
+  ArduinoJson::Allocator* jsonAllocator() override { return &json; }
 
   bool startStep(const Step& step) override {
     if (step.kind != Step::Line && step.kind != Step::Status) return on_the_mesh = loop.start(step);

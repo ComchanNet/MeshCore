@@ -15,6 +15,7 @@
 #include "../bridges/MQTTBridge.h"
 #include "../esp32/TlsTrust.h"
 #include "AtalayaBrokerSlots.h"
+#include "AtalayaJsonMemory.h"
 #include "AtalayaLink.h"
 
 using namespace atalaya;
@@ -45,22 +46,10 @@ struct Guard {
   SemaphoreHandle_t _lock;
 };
 
-// A message may hold a password, so what is given back is wiped first.
-struct PsramJson : ArduinoJson::Allocator {
-  void* allocate(size_t size) override { return heap_caps_malloc_prefer(size, 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL); }
-  void deallocate(void* p) override {
-    if (p) wipeMemory(p, heap_caps_get_allocated_size(p));
-    heap_caps_free(p);
-  }
-  void* reallocate(void* p, size_t size) override {
-    const size_t had = p ? heap_caps_get_allocated_size(p) : 0;
-    if (p && size <= had && size > had / 2) return p;
-    void* moved = allocate(size);
-    if (!moved) return nullptr;
-    if (p) memcpy(moved, p, had < size ? had : size);
-    deallocate(p);
-    return moved;
-  }
+struct PsramJson : WipedMemory {
+ protected:
+  void* take(size_t size) override { return heap_caps_malloc_prefer(size, 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL); }
+  void give(void* block) override { heap_caps_free(block); }
 };
 
 class TlsClient : public TlsTrust::Client {

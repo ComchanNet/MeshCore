@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <string>
 #include <vector>
+#include "helpers/atalaya/AtalayaJsonMemory.h"
 #include "helpers/atalaya/AtalayaLinkPolicy.h"
 #include "helpers/atalaya/AtalayaMessages.h"
 #include "helpers/atalaya/AtalayaOutbox.h"
@@ -309,6 +310,73 @@ TEST(Messages, RoundsWhatAFloatAdds) {
   serializeJson(doc["radio"], text);
   EXPECT_EQ(text, "{\"freqMHz\":910.525,\"bwKHz\":62.5,\"sf\":0,\"cr\":0,\"txPowerDbm\":0}");
   EXPECT_TRUE(doc["settingsError"].is<const char*>());
+}
+
+// Every block has guard bytes behind it, as the ESP32 puts them, and must come back wiped.
+struct GuardedMemory : WipedMemory {
+  std::vector<std::pair<uint8_t*, size_t>> blocks;
+  bool full = false;
+  void* take(size_t size) override {
+    if (full) return nullptr;
+    uint8_t* block = static_cast<uint8_t*>(malloc(size + 4));
+    memset(block + size, 0xAB, 4);
+    blocks.push_back({block, size});
+    return block;
+  }
+  void give(void* p) override {
+    for (size_t i = 0; i < blocks.size(); i++) {
+      if (blocks[i].first != p) continue;
+      for (size_t n = 0; n < blocks[i].second; n++) EXPECT_EQ(blocks[i].first[n], 0) << "left behind";
+      for (size_t n = 0; n < 4; n++) EXPECT_EQ(blocks[i].first[blocks[i].second + n], 0xAB) << "wrote past the end";
+      blocks.erase(blocks.begin() + i);
+      free(p);
+      return;
+    }
+    ADD_FAILURE() << "not one of its blocks";
+  }
+};
+
+TEST(JsonMemory, WipesEachBlockAndNothingBehindIt) {
+  GuardedMemory memory;
+  for (size_t size = 0; size < 70; size++) {
+    void* p = memory.allocate(size);
+    ASSERT_NE(p, nullptr);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(p) % 8, 0u);
+    memset(p, 0x55, size);
+    memory.deallocate(p);
+  }
+  memory.deallocate(nullptr);
+  EXPECT_TRUE(memory.blocks.empty());
+}
+
+TEST(JsonMemory, KeepsWhatABlockHeldWhenItsSizeChanges) {
+  GuardedMemory memory;
+  char* p = static_cast<char*>(memory.reallocate(nullptr, 7));
+  memcpy(p, "secret", 7);
+  p = static_cast<char*>(memory.reallocate(p, 101));
+  EXPECT_STREQ(p, "secret");
+  p = static_cast<char*>(memory.reallocate(p, 9));
+  EXPECT_STREQ(p, "secret");
+  memory.full = true;
+  EXPECT_EQ(memory.reallocate(p, 200), nullptr);
+  EXPECT_EQ(memory.reallocate(p, 7), p);
+  EXPECT_STREQ(p, "secret");
+  EXPECT_EQ(memory.allocate(SIZE_MAX), nullptr);
+  memory.deallocate(p);
+  EXPECT_TRUE(memory.blocks.empty());
+}
+
+TEST(JsonMemory, HoldsDocuments) {
+  GuardedMemory memory;
+  {
+    JsonDocument doc(&memory);
+    ASSERT_FALSE(deserializeJson(doc, "{\"password\":\"abc\",\"list\":[1,2.5,\"a longer text than before\"],\"x\":{\"y\":null}}"));
+    for (int i = 0; i < 300; i++) doc["more"][i] = std::string(i % 23, 'x');
+    doc.shrinkToFit();
+    EXPECT_STREQ(doc["password"], "abc");
+    EXPECT_EQ(doc["more"].size(), 300u);
+  }
+  EXPECT_TRUE(memory.blocks.empty());
 }
 
 int main(int argc, char** argv) {
