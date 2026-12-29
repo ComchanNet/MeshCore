@@ -1,0 +1,87 @@
+name: Release Atalaya Edge Firmware
+
+# This fork's own releases of the companion observer with the Atalaya edge. See RELEASE.md.
+# A tag starts it, because this fork's default branch mirrors upstream and has no workflows of its own,
+# and GitHub offers a manual start only for workflows on the default branch.
+on:
+  push:
+    tags:
+      - 'atalaya-v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: atalaya-firmware-release
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone Repo
+        uses: actions/checkout@v4
+
+      - name: Setup Build Environment
+        uses: ./.github/actions/setup-build-environment
+
+      - name: Run release script tests
+        run: |
+          python3 -B -m unittest discover -s scripts/tests -p 'test_*.py' -v
+          python3 -B scripts/verify_ota_channel.py --self-test
+
+      - name: Run unit tests
+        run: pio test -e native -e native_ota_channel
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone Repo
+        uses: actions/checkout@v4
+
+      - name: Setup Build Environment
+        uses: ./.github/actions/setup-build-environment
+
+      - name: Build
+        run: python3 scripts/atalaya_release.py "$GITHUB_REF_NAME"
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: out
+          if-no-files-found: error
+
+  draft:
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Clone Repo
+        uses: actions/checkout@v4
+
+      - name: Download
+        uses: actions/download-artifact@v4
+        with:
+          name: firmware
+          path: out
+
+      - name: Make the draft release
+        run: |
+          (cd out && sha256sum -c SHA256SUMS)
+          # Devices read their update from a published release, so its files never change.
+          state=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || echo none)
+          if [ "$state" = false ]; then
+            echo "::error::$TAG is published already. Tag a higher build number."
+            exit 1
+          fi
+          if [ "$state" = none ]; then
+            sed -e "s|@REPOSITORY@|$GITHUB_REPOSITORY|g" -e "s|@TAG@|$TAG|g" scripts/atalaya-release-notes.md > notes.md
+            gh release create "$TAG" --draft --verify-tag --title "Atalaya edge firmware ${TAG#atalaya-}" --notes-file notes.md
+          fi
+          gh release upload "$TAG" out/* --clobber
