@@ -349,7 +349,7 @@ int main() {
   memset((void*)&computer.prefs, 0, sizeof(computer.prefs));
   memset(&computer.owners, 0, sizeof(computer.owners));
   for (int i = 0; i < MQTT_PREFS_SLOT_COUNT; i++) clearSlot(computer.prefs, i);
-  strcpy(computer.prefs.mqtt_slot_preset[0], "analyzer-us");   // as a new device has it
+  strcpy(computer.prefs.mqtt_slot_preset[0], "analyzer-us");   // one its owner set up
   std::string settings = env("ATALAYA_SETTINGS", "");
   for (size_t at = 0; at < settings.size();) {
     size_t end = settings.find(',', at);

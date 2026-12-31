@@ -70,10 +70,12 @@ device is lost.
   device answers, closes its connections, installs it and restarts, which takes about two minutes. If that fails it goes on
   with the firmware it has and says why. With `atalaya.self read` Atalaya sees that there is one but cannot install it.
   Only release builds look: one you build with `pio run` does not know where its firmware comes from.
-- **MQTT brokers.** They go into slots that are empty. A slot you set yourself is never changed, and one you change
-  after Atalaya filled it is yours from then on. They keep publishing while Atalaya is away, also after a restart.
-  `set atalaya.enabled off`, `set atalaya.self read` or `off`, and revoking the key in Atalaya empty them. What is
-  published stays the device's own setting.
+- **MQTT brokers.** A new device has none: it publishes nowhere until you choose a broker, in Atalaya or on the device.
+  One that ran another observer firmware keeps the brokers it had, `analyzer-us` and `analyzer-eu` if you never changed
+  them; `set mqtt1.preset none` and `set mqtt2.preset none` remove those. Atalaya's go into slots that are empty. A slot
+  you set yourself is never changed, and one you change after Atalaya filled it is yours from then on. They keep
+  publishing while Atalaya is away, also after a restart. `set atalaya.enabled off`, `set atalaya.self read` or `off`,
+  and revoking the key in Atalaya empty them. What is published stays the device's own setting.
 - **Other repeaters.** It enrolls this radio as an admin on a repeater of yours, reads and changes its settings, reads its
   status, sensors and neighbors, and restarts it: one command at a time, over the same radio the app uses. A repeater
   that is not a contact yet becomes one. The password for enrolling is used once and kept only in memory.

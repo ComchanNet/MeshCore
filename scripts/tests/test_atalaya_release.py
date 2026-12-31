@@ -68,6 +68,14 @@ class AtalayaReleaseTest(unittest.TestCase):
         poll = (release.ROOT / "scripts/poll-ota-variants.txt").read_text().split()
         self.assertFalse(set(release.variants()) & set(poll))
 
+    def test_a_new_device_publishes_nowhere(self):
+        for name in release.variants():
+            files = [p.read_text() for p in release.ROOT.glob("variants/*/platformio.ini")]
+            section = next(t.split("[env:%s]\n" % name)[1].split("\n[")[0] for t in files if "[env:%s]\n" % name in t)
+            # Upstream's own defaults are a broker in each of these two.
+            for slot in (1, 2):
+                self.assertIn("\n  -D MQTT_DEFAULT_SLOT%d_PRESET='\"none\"'\n" % slot, section)
+
 
 if __name__ == "__main__":
     unittest.main()
