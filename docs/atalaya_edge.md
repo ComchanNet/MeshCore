@@ -103,6 +103,8 @@ device is lost.
 
 ## For developers
 
+To add the edge to firmware of your own, see [Adding the Atalaya edge to your firmware](atalaya_integration.md).
+
 `src/helpers/atalaya/` holds the edge. Everything but `AtalayaClient` is free of Arduino and covered by
 the `test/test_atalaya_*` suites.
 
