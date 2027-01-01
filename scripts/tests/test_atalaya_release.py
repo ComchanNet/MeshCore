@@ -1,6 +1,7 @@
 """Check the names, update manifests and guards of this fork's own releases."""
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -75,6 +76,14 @@ class AtalayaReleaseTest(unittest.TestCase):
             # Upstream's own defaults are a broker in each of these two.
             for slot in (1, 2):
                 self.assertIn("\n  -D MQTT_DEFAULT_SLOT%d_PRESET='\"none\"'\n" % slot, section)
+
+    def test_a_release_runs_every_unit_test(self):
+        text = (release.ROOT / ".github/workflows/release-atalaya-firmware.yml").read_text()
+        sections = re.findall(r"^\[env:(native\w*)\]\n(.*?)(?=^\[|\Z)", (release.ROOT / "platformio.ini").read_text(), re.M | re.S)
+        suites = {name for name, body in sections if "test_framework" in body}
+        self.assertIn("native_webconfig_login", suites)
+        self.assertEqual(set(re.findall(r"-e (\S+)", re.search(r"pio test .*", text)[0])), suites)
+        self.assertIn("run: node test/test_webconfig_login/browser.js webui/index.html\n", text)
 
 
 if __name__ == "__main__":

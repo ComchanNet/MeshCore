@@ -164,6 +164,8 @@ class State:
         self.initial_setup = args.setup and self.cfg["wifi"]["ssid"] == ""
         self.start = time.time()
         self.challenges = {}
+        self.login_fails = 0
+        self.login_lock_until = 0.0
         self.session = None            # cookie token when logged in (LAN mode)
         self.batch = {"state": "idle"}
         self.cli = {"state": "idle"}   # deferred CLI sequence, see /api/cli
@@ -861,6 +863,8 @@ class Handler(BaseHTTPRequestHandler):
             nonce = secrets.token_hex(16).upper()
             if ST.setup_mode:
                 return self._json(200, {"ok": True})
+            if self._login_locked():
+                return
             with ST.lock:
                 now = time.monotonic()
                 for n in [n for n, exp in ST.challenges.items() if exp <= now]:
@@ -941,11 +945,21 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(html)
 
+    def _login_locked(self):
+        with ST.lock:
+            locked = time.monotonic() < ST.login_lock_until
+        if locked:
+            self._json(429, {"error": "locked, retry in 30s"})
+        return locked
+
     def _login(self):
+        raw = self._read_body()
         if ST.setup_mode:
             return self._json(200, {"ok": True})
+        if self._login_locked():
+            return
         try:
-            body = json.loads(self._read_body() or b"{}")
+            body = json.loads(raw or b"{}")
         except ValueError:
             return self._json(400, {"error": "bad request"})
         if not isinstance(body, dict) or "password" in body:
@@ -960,7 +974,14 @@ class Handler(BaseHTTPRequestHandler):
         if time.monotonic() >= expires:
             return self._json(409, {"error": "login expired, try again", "retry": True})
         if not hmac.compare_digest(expected.encode(), proof.encode()):
+            with ST.lock:
+                ST.login_fails += 1
+                if ST.login_fails >= 5:
+                    ST.login_lock_until = time.monotonic() + 30
+                    ST.login_fails = 0
             return self._json(401, {"error": "wrong password"})
+        with ST.lock:
+            ST.login_fails = 0
         ST.session = secrets.token_hex(16)
         return self._json(200, {"ok": True},
                           [("Set-Cookie", "wcs=%s; HttpOnly; SameSite=Lax; Path=/" % ST.session)])

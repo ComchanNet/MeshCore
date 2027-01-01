@@ -475,7 +475,11 @@ after 10 minutes with no client. Build with `-D WEBCONFIG_AP_PASSWORD='"..."'` t
 
 **Security.** The setup AP has no login and sends credentials over plain HTTP, so
 provision somewhere private and use LAN mode afterward. LAN mode uses the admin password,
-a 20-minute idle session, and a 30-second lockout after five failed logins.
+a 20-minute idle session, and a 30-second lockout after five failed logins. Logging in does
+not send the password itself, but the page is still plain HTTP. Someone who can listen on
+your network can record a login and guess the password offline, take over the session, and
+read what you save, including a new admin password. The same password is used for remote
+admin over the mesh, so make it long and random, and use LAN mode only on a network you trust.
 
 **ThinkNode M7 on Ethernet** with no WiFi configured opens the portal on the LAN at first
 boot. The serial log and display show a one-time login code, and you must set a new
